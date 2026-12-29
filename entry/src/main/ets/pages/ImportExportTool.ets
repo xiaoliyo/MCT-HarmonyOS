@@ -68,41 +68,26 @@ function getFileNameFromUri(uri: string): string {
   return uri;
 }
 
-/** Check whether a document URI points to a file bigger than maxSize. */
-function isUriTooBig(uri: string, maxSize: number): boolean {
+/** Check the size and read the document using the same descriptor. */
+async function readUriRaw(uri: string): Promise<Uint8Array | null> {
   let file: fileIo.File | null = null;
   try {
-    file = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
-    const stat: fileIo.Stat = fileIo.statSync(file.fd);
-    return stat.size > maxSize;
-  } catch (e) {
-    return false;
-  } finally {
-    if (file !== null) {
-      try {
-        fileIo.closeSync(file);
-      } catch (e2) {
-        // Ignore.
-      }
+    file = await fileIo.open(uri, fileIo.OpenMode.READ_ONLY);
+    const stat: fileIo.Stat = await fileIo.stat(file.fd);
+    if (stat.size > IET_MAX_FILE_SIZE) {
+      NfcService.toast('错误：文件过大（内存不足）', true);
+      return null;
     }
-  }
-}
-
-/** Read a document URI as raw bytes (Common.readUriRaw). */
-function readUriRaw(uri: string): Uint8Array | null {
-  let file: fileIo.File | null = null;
-  try {
-    file = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
-    const stat: fileIo.Stat = fileIo.statSync(file.fd);
     const buf: ArrayBuffer = new ArrayBuffer(stat.size);
-    fileIo.readSync(file.fd, buf);
+    await fileIo.read(file.fd, buf);
     return new Uint8Array(buf);
   } catch (e) {
+    NfcService.toast('错误：无法读取文件', true);
     return null;
   } finally {
     if (file !== null) {
       try {
-        fileIo.closeSync(file);
+        await fileIo.close(file);
       } catch (e2) {
         // Ignore.
       }
@@ -110,25 +95,8 @@ function readUriRaw(uri: string): Uint8Array | null {
   }
 }
 
-/** Read a document URI as bytes (numbers 0-255). Returns null on error. */
-function readUriBytes(uri: string): number[] | null {
-  const raw: Uint8Array | null = readUriRaw(uri);
-  if (raw === null) {
-    return null;
-  }
-  return MctFiles.uint8ToArray(raw);
-}
-
-/**
- * Read a document URI line by line (Common.readUriLineByLine).
- * If readAll is false, comments (#), empty lines and trailing
- * comments are removed.
- */
-function readUriLines(uri: string, readAll: boolean): string[] | null {
-  const raw: Uint8Array | null = readUriRaw(uri);
-  if (raw === null) {
-    return null;
-  }
+/** Decode document lines, optionally stripping comments and empty lines. */
+function decodeUriLines(raw: Uint8Array, readAll: boolean): string[] {
   const decoder: util.TextDecoder = new util.TextDecoder('utf-8');
   const content: string = decoder.decodeToString(raw);
   const rawLines: string[] = content.split(/\r\n|\r|\n/);
@@ -241,6 +209,7 @@ struct ImportExportToolPage {
   private pathStack: NavPathStack = new NavPathStack();
   // Was this tool opened by another page to export a file?
   private isCalledWithExportFile: boolean = false;
+  @State private importing: boolean = false;
   private isExport: boolean = false;
   private isDumpFile: boolean = false;
   private file: string = '';
@@ -571,8 +540,13 @@ struct ImportExportToolPage {
     const docPicker: picker.DocumentViewPicker =
       new picker.DocumentViewPicker(MctApp.getContext());
     docPicker.select(selectOptions)
-      .then((uris: Array<string>): void => {
-        this.readConvertAndSaveImportData(uris);
+      .then(async (uris: Array<string>): Promise<void> => {
+        this.importing = true;
+        try {
+          await this.readConvertAndSaveImportData(uris);
+        } finally {
+          this.importing = false;
+        }
       })
       .catch((error: BusinessError): void => {
         // Selection was canceled.
@@ -605,35 +579,24 @@ struct ImportExportToolPage {
    * Import the file(s) by reading, converting and saving them
    * (readConvertAndSaveImportData).
    */
-  private readConvertAndSaveImportData(uris: Array<string>): void {
+  private async readConvertAndSaveImportData(uris: Array<string>): Promise<void> {
     for (let u: number = 0; u < uris.length; u++) {
       const uri: string = uris[u];
-      // Basic protection against out of memory (the Android original
-      // catches OutOfMemoryError).
-      if (isUriTooBig(uri, IET_MAX_FILE_SIZE)) {
-        NfcService.toast('错误：文件过大（内存不足）', true);
+      const raw: Uint8Array | null = await readUriRaw(uri);
+      if (raw === null) {
         continue;
       }
-      // Read file.
-      let content: string[] | null = null;
+      let content: string[];
       if (this.fileType !== FileType.BIN) {
         // Read text file (including comments, if it is a key file).
-        content = readUriLines(uri, !this.isDumpFile);
+        content = decodeUriLines(raw, !this.isDumpFile);
       } else {
-        // Read binary file and convert it to a string (since convert()
-        // works only on strings).
-        const bytes: number[] | null = readUriBytes(uri);
-        if (bytes !== null) {
-          let binary: string = '';
-          for (let i: number = 0; i < bytes.length; i++) {
-            binary += String.fromCharCode(bytes[i] & 0xFF);
-          }
-          content = [binary];
+        // Convert binary data to a string (convert() works only on strings).
+        let binary: string = '';
+        for (let i: number = 0; i < raw.length; i++) {
+          binary += String.fromCharCode(raw[i]);
         }
-      }
-      if (content === null) {
-        NfcService.toast('错误：无法读取文件', true);
-        continue;
+        content = [binary];
       }
 
       // Prepare file names and paths.
@@ -1114,6 +1077,7 @@ struct ImportExportToolPage {
         }
         .width('100%')
         .padding(5)
+        .enabled(!this.importing)
       }
       .align(Alignment.Top)
       .width('100%')
